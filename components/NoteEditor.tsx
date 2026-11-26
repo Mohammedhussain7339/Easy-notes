@@ -2,8 +2,22 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { useSelector } from "react-redux";
+import { useDispatch, useSelector } from "react-redux";
 import type { RootState } from "@/app/store/store";
+import {
+  attachmentAdded,
+  attachmentRemoved,
+  notePatched,
+  noteRemoved,
+  noteUpserted,
+} from "@/app/store/notesSlice";
+import {
+  createNote,
+  notesRequest,
+  removeNote,
+  updateNote,
+} from "@/lib/notesApi";
+import type { Attachment, Category, Note, NoteDraft } from "@/lib/notesApi";
 
 import {
   EditorContent,
@@ -47,16 +61,7 @@ import {
 // TYPES
 // ============================================
 
-type Category = "Personal" | "Work" | "Ideas" | "Journal" | "To-do" | "Other";
-
-interface Attachment {
-  id: string;
-  fileName: string;
-  contentType: string;
-  size: number;
-  key: string;
-  uploadedAt?: string;
-}
+type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 interface UploadItem {
   id: string;
@@ -70,40 +75,9 @@ interface PendingFile {
   file: File;
 }
 
-interface Note {
-  id: string;
-  userId?: string;
-  title: string;
-  content: string;
-  category: Category;
-  pinned: boolean;
-  attachments?: Attachment[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface NoteDraft {
-  title: string;
-  content: string;
-  category: Category;
-}
-
 interface Props {
   mode: "new" | "edit";
   initialNote?: Note;
-}
-
-interface ApiResponse<T = unknown> {
-  success: boolean;
-  message?: string;
-  note?: T;
-  notes?: Note[];
-  uploadUrl?: string;
-  fields?: Record<string, string>;
-  key?: string;
-  downloadUrl?: string;
-  attachment?: Attachment;
-  attachments?: Attachment[];
 }
 
 interface UploadUrlResult {
@@ -137,6 +111,9 @@ const CATEGORY_COLORS: Record<Category, string> = {
 const MAX_FILES = 5;
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
+// Wait this long after the last change before saving
+const AUTOSAVE_DELAY = 1500;
+
 const ACCEPT = ".jpg,.jpeg,.png,.gif,.webp,.pdf,.doc,.docx";
 
 const ALLOWED_EXT = ACCEPT.split(",").map((e) => e.slice(1));
@@ -153,46 +130,6 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 const NOTES_API = "https://e0c8z9dp7l.execute-api.ap-south-1.amazonaws.com/dev";
-
-// ============================================
-// API REQUEST
-// ============================================
-
-async function notesRequest<T = unknown>(
-  data: Record<string, unknown>,
-): Promise<ApiResponse<T>> {
-  const response = await fetch(NOTES_API, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(data),
-    cache: "no-store",
-  });
-
-  const responseText = await response.text();
-
-  let result: any;
-
-  try {
-    result = JSON.parse(responseText);
-
-    // Handle nested Lambda/API Gateway response
-    if (result?.body !== undefined) {
-      result =
-        typeof result.body === "string" ? JSON.parse(result.body) : result.body;
-    }
-  } catch {
-    console.error("Invalid API response:", responseText);
-    throw new Error("Invalid server response.");
-  }
-
-  if (!response.ok || !result?.success) {
-    throw new Error(result?.message || "Notes request failed.");
-  }
-
-  return result as ApiResponse<T>;
-}
 
 // ============================================
 // FILE HELPERS
@@ -216,56 +153,6 @@ function formatSize(bytes: number): string {
   }
 
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-// ============================================
-// CREATE NOTE
-// ============================================
-
-async function createNote(userId: string, draft: NoteDraft): Promise<Note> {
-  const result = await notesRequest<Note>({
-    action: "create",
-    userId,
-    ...draft,
-    pinned: false,
-  });
-
-  if (!result.note?.id) {
-    throw new Error("Note ID was not returned by the server.");
-  }
-
-  return result.note;
-}
-
-// ============================================
-// UPDATE NOTE
-// ============================================
-
-async function updateNote(
-  userId: string,
-  id: string,
-  draft: NoteDraft,
-  pinned: boolean,
-): Promise<void> {
-  await notesRequest({
-    action: "update",
-    userId,
-    id,
-    ...draft,
-    pinned,
-  });
-}
-
-// ============================================
-// DELETE NOTE
-// ============================================
-
-async function removeNote(userId: string, id: string): Promise<void> {
-  await notesRequest({
-    action: "delete",
-    userId,
-    id,
-  });
 }
 
 // ============================================
@@ -473,6 +360,11 @@ function convertCredentialLines(editor: Editor) {
 
 function getMarkdown(editor: Editor): string {
   return (editor.storage as any).markdown.getMarkdown().trim();
+}
+
+// Snapshot of what the server has. If it matches, there's nothing to save.
+function makeKey(title: string, content: string, category: Category): string {
+  return JSON.stringify([title.trim() || "Untitled note", content.trim(), category]);
 }
 
 const LIST_LINE = /^\s*([-*]|\d+[.)])\s+/;
@@ -1187,6 +1079,7 @@ function AttachmentRow({
 
 export default function NoteEditor({ mode, initialNote }: Props) {
   const router = useRouter();
+  const dispatch = useDispatch();
 
   const user = useSelector((state: RootState) => state.user);
 
@@ -1194,11 +1087,6 @@ export default function NoteEditor({ mode, initialNote }: Props) {
 
   // Form states
   const [title, setTitle] = useState(initialNote?.title || "");
-
-  // Markdown text of the note. The editor keeps this in sync as you type.
-  const [content, setContent] = useState(initialNote?.content || "");
-
-  const [contentDirty, setContentDirty] = useState(false);
 
   const [category, setCategory] = useState<Category>(
     initialNote?.category || "Personal",
@@ -1208,31 +1096,66 @@ export default function NoteEditor({ mode, initialNote }: Props) {
     initialNote?.attachments ?? [],
   );
 
-  // Files waiting to be uploaded for a new note
+  // Files waiting for the note to exist (new notes)
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
 
   // Active and failed uploads
   const [uploads, setUploads] = useState<UploadItem[]>([]);
 
-  // A new note is created before its attachments are uploaded
-  const [persistedNoteId, setPersistedNoteId] = useState("");
+  // Becomes set after the first autosave creates a new note
+  const [noteId, setNoteId] = useState(initialNote?.id ?? "");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
 
   // In-app confirmation dialog (replaces window.confirm)
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
 
-  const noteId = mode === "edit" ? initialNote?.id || "" : persistedNoteId;
-
   const activeUploads = uploads.filter((upload) => !upload.error).length;
 
-  const uploading = activeUploads > 0;
 
   const totalAttachments =
     attachments.length + pendingFiles.length + activeUploads;
+
+  // ---------- Autosave refs (always current, safe inside timers) ----------
+  const latest = useRef({ title, category });
+  latest.current = { title, category };
+
+  const pendingRef = useRef<PendingFile[]>([]);
+  pendingRef.current = pendingFiles;
+
+  const noteIdRef = useRef(initialNote?.id ?? "");
+  const lastMarkdownRef = useRef(initialNote?.content ?? "");
+  // Last version known to be on the server (null = note not created yet)
+  const lastSavedRef = useRef<string | null>(null);
+  const dirtyRef = useRef(false);
+  const deletedRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const saveRef = useRef<() => Promise<boolean>>(async () => true);
+
+  function clearTimer() {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }
+
+  // Only touches refs, so it's safe to call from editor callbacks
+  function scheduleAutosave() {
+    if (deletedRef.current) return;
+
+    dirtyRef.current = true;
+    clearTimer();
+
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void saveRef.current();
+    }, AUTOSAVE_DELAY);
+  }
 
   // ============================================
   // RICH TEXT EDITOR (TIPTAP)
@@ -1295,11 +1218,22 @@ export default function NoteEditor({ mode, initialNote }: Props) {
 
     onCreate({ editor }) {
       convertCredentialLines(editor);
+
+      // Existing note: remember what's on the server right now
+      if (initialNote) {
+        const markdown = getMarkdown(editor);
+        lastMarkdownRef.current = markdown;
+        lastSavedRef.current = makeKey(
+          initialNote.title,
+          markdown,
+          initialNote.category,
+        );
+      }
     },
 
     onUpdate({ editor }) {
-      setContent(getMarkdown(editor));
-      setContentDirty(true);
+      lastMarkdownRef.current = getMarkdown(editor);
+      scheduleAutosave();
     },
 
     onBlur({ editor }) {
@@ -1307,17 +1241,20 @@ export default function NoteEditor({ mode, initialNote }: Props) {
     },
   });
 
-  // Lock the editor while saving
+  // Lock the editor only while deleting / leaving (NOT while autosaving)
   useEffect(() => {
     editor?.setEditable(!loading);
   }, [editor, loading]);
 
   function currentMarkdown(): string {
-    if (!editor) return content.trim();
+    if (!editor || editor.isDestroyed) return lastMarkdownRef.current.trim();
 
     convertCredentialLines(editor);
 
-    return getMarkdown(editor);
+    const markdown = getMarkdown(editor);
+    lastMarkdownRef.current = markdown;
+
+    return markdown;
   }
 
   // ============================================
@@ -1362,6 +1299,7 @@ export default function NoteEditor({ mode, initialNote }: Props) {
       );
 
       setAttachments((list) => [...list, attachment]);
+      dispatch(attachmentAdded({ noteId: targetNoteId, attachment }));
 
       setUploads((list) => list.filter((upload) => upload.id !== tempId));
 
@@ -1383,6 +1321,149 @@ export default function NoteEditor({ mode, initialNote }: Props) {
       return false;
     }
   }
+
+  // ============================================
+  // AUTOSAVE (runs one save at a time)
+  // ============================================
+
+  async function doSave(): Promise<boolean> {
+    if (!dirtyRef.current || deletedRef.current) return true;
+
+    if (!userId) {
+      setError("Please sign in to save your notes.");
+      setSaveStatus("error");
+      return false;
+    }
+
+    const markdown = currentMarkdown();
+    const { title: currentTitle, category: currentCategory } = latest.current;
+    const hasFiles = pendingRef.current.length > 0;
+
+    // Never create an empty note
+    if (!currentTitle.trim() && !markdown && !hasFiles) {
+      dirtyRef.current = false;
+      return true;
+    }
+
+    // Nothing actually changed since the last save: skip the API call
+    const key = makeKey(currentTitle, markdown, currentCategory);
+
+    if (noteIdRef.current && !hasFiles && key === lastSavedRef.current) {
+      dirtyRef.current = false;
+      return true;
+    }
+
+    // Cleared before saving so edits made during the save trigger another one
+    dirtyRef.current = false;
+    setSaveStatus("saving");
+    setError("");
+
+    const draft: NoteDraft = {
+      title: currentTitle.trim() || "Untitled note",
+      content: markdown,
+      category: currentCategory,
+    };
+
+    try {
+      if (!noteIdRef.current) {
+        const created = await createNote(String(userId), draft);
+
+        noteIdRef.current = created.id;
+        setNoteId(created.id);
+        dispatch(noteUpserted(created));
+      } else {
+        await updateNote(
+          String(userId),
+          noteIdRef.current,
+          draft,
+          initialNote?.pinned ?? false,
+        );
+
+        dispatch(
+          notePatched({
+            id: noteIdRef.current,
+            changes: { ...draft, updatedAt: new Date().toISOString() },
+          }),
+        );
+      }
+
+      lastSavedRef.current = key;
+
+      // Upload files that were waiting for the note to exist
+      for (const pending of [...pendingRef.current]) {
+        const success = await uploadOne(pending.file, noteIdRef.current);
+
+        if (!success) {
+          throw new Error(`Could not upload ${pending.file.name}.`);
+        }
+
+        pendingRef.current = pendingRef.current.filter(
+          (item) => item.id !== pending.id,
+        );
+        setPendingFiles((list) =>
+          list.filter((item) => item.id !== pending.id),
+        );
+      }
+
+      setSaveStatus(dirtyRef.current ? "saving" : "saved");
+      return true;
+    } catch (err) {
+      dirtyRef.current = true;
+      setSaveStatus("error");
+      setError(err instanceof Error ? err.message : "Could not save.");
+      return false;
+    }
+  }
+
+  function runSave(): Promise<boolean> {
+    const next = queueRef.current.then(doSave, doSave) as Promise<boolean>;
+    queueRef.current = next;
+    return next;
+  }
+
+  saveRef.current = runSave;
+
+  // Save when the tab is hidden/closed or the component unmounts
+  useEffect(() => {
+    function flush() {
+      if (dirtyRef.current && !deletedRef.current) {
+        clearTimer();
+        void saveRef.current();
+      }
+    }
+
+    function onVisibility() {
+      if (document.visibilityState === "hidden") flush();
+    }
+
+    function onBeforeUnload(event: BeforeUnloadEvent) {
+      if (!dirtyRef.current) return;
+
+      const { title: t, category: c } = latest.current;
+      const unchanged =
+        noteIdRef.current &&
+        makeKey(t, lastMarkdownRef.current, c) === lastSavedRef.current;
+
+      if (unchanged) {
+        dirtyRef.current = false;
+        return;
+      }
+
+      flush();
+      event.preventDefault();
+    }
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      flush();
+    };
+  }, []);
 
   // ============================================
   // HANDLE FILE SELECTION
@@ -1435,105 +1516,60 @@ export default function NoteEditor({ mode, initialNote }: Props) {
 
     if (accepted.length === 0) return;
 
-    // New note: stage files until the note has been created
-    if (mode === "new" && !noteId) {
+    // Note doesn't exist yet: stage the files and save right away,
+    // which creates the note and uploads them
+    if (!noteIdRef.current) {
       const staged = accepted.map((file) => ({
         id: crypto.randomUUID(),
         file,
       }));
 
+      pendingRef.current = [...pendingRef.current, ...staged];
       setPendingFiles((list) => [...list, ...staged]);
+
+      dirtyRef.current = true;
+      clearTimer();
+      void runSave();
 
       return;
     }
 
     // Existing note: upload immediately
     for (const file of accepted) {
-      await uploadOne(file, noteId);
+      await uploadOne(file, noteIdRef.current);
     }
   }
 
   // ============================================
-  // SAVE NOTE
+  // GO BACK (saves automatically, no discard prompt)
   // ============================================
 
-  async function saveNote() {
-    const markdown = currentMarkdown();
+  async function goBack() {
+    if (loading) return;
 
-    if (!title.trim() && !markdown && pendingFiles.length === 0) return;
-
-    if (!userId) {
-      setError("Please sign in to save your notes.");
-      return;
-    }
-
-    if (uploading || loading) {
-      setError("Wait for your files to finish uploading.");
-      return;
-    }
-
-    if (mode === "edit" && !initialNote?.id) {
-      setError("Note ID is missing.");
-      return;
-    }
-
+    clearTimer();
     setLoading(true);
-    setError("");
 
-    const draft: NoteDraft = {
-      title: title.trim() || "Untitled note",
-      content: markdown,
-      category,
-    };
+    const ok = await runSave();
 
-    try {
-      let targetNoteId = noteId;
-
-      if (mode === "new" && !targetNoteId) {
-        // 1. Create note first
-        const createdNote = await createNote(String(userId), draft);
-
-        targetNoteId = createdNote.id;
-
-        setPersistedNoteId(targetNoteId);
-      } else if (targetNoteId) {
-        // Update existing or previously created note
-        await updateNote(
-          String(userId),
-          targetNoteId,
-          draft,
-          initialNote?.pinned ?? false,
-        );
-      }
-
-      // 2. Upload pending files after note creation
-      if (pendingFiles.length > 0) {
-        const filesToUpload = [...pendingFiles];
-
-        for (const pending of filesToUpload) {
-          const success = await uploadOne(pending.file, targetNoteId);
-
-          if (!success) {
-            throw new Error(
-              `Could not upload ${pending.file.name}. You can retry by saving again.`,
-            );
-          }
-
-          setPendingFiles((list) =>
-            list.filter((item) => item.id !== pending.id),
-          );
-        }
-      }
-
+    if (ok) {
       router.push("/");
-      router.refresh();
-    } catch (err) {
-      console.error("Save note error:", err);
-
-      setError(err instanceof Error ? err.message : "Something went wrong.");
-    } finally {
-      setLoading(false);
+      return;
     }
+
+    setLoading(false);
+
+    setConfirm({
+      title: "Couldn't save your changes",
+      message: "Leave anyway? Your latest edits may be lost.",
+      confirmLabel: "Leave",
+      cancelLabel: "Stay",
+      danger: true,
+      onConfirm: () => {
+        dirtyRef.current = false; // stop the unmount flush from retrying
+        router.push("/");
+      },
+    });
   }
 
   // ============================================
@@ -1541,7 +1577,7 @@ export default function NoteEditor({ mode, initialNote }: Props) {
   // ============================================
 
   async function handleRemoveAttachment(attachmentId: string) {
-    if (!userId || !noteId || loading) return;
+    if (!userId || !noteIdRef.current || loading) return;
 
     setConfirm({
       title: "Remove attachment?",
@@ -1552,10 +1588,17 @@ export default function NoteEditor({ mode, initialNote }: Props) {
         setError("");
 
         try {
-          await deleteAttachment(String(userId), noteId, attachmentId);
+          await deleteAttachment(
+            String(userId),
+            noteIdRef.current,
+            attachmentId,
+          );
 
           setAttachments((list) =>
             list.filter((item) => item.id !== attachmentId),
+          );
+          dispatch(
+            attachmentRemoved({ noteId: noteIdRef.current, attachmentId }),
           );
         } catch (err) {
           setError(
@@ -1571,14 +1614,14 @@ export default function NoteEditor({ mode, initialNote }: Props) {
   // ============================================
 
   async function deleteNote() {
-    if (!initialNote?.id || loading) return;
+    if (!noteIdRef.current || loading) return;
 
     if (!userId) {
       setError("Please sign in to delete notes.");
       return;
     }
 
-    const noteToDelete = initialNote.id;
+    const noteToDelete = noteIdRef.current;
 
     setConfirm({
       title: "Delete this note?",
@@ -1586,21 +1629,25 @@ export default function NoteEditor({ mode, initialNote }: Props) {
       confirmLabel: "Delete note",
       danger: true,
       onConfirm: async () => {
+        // Stop autosave from re-saving a note we're deleting
+        deletedRef.current = true;
+        clearTimer();
         setLoading(true);
         setError("");
 
         try {
+          await queueRef.current; // let any in-flight save finish first
           await removeNote(String(userId), noteToDelete);
+          dispatch(noteRemoved(noteToDelete));
 
           router.push("/");
-          router.refresh();
         } catch (err) {
           console.error("Delete note error:", err);
 
+          deletedRef.current = false;
           setError(
             err instanceof Error ? err.message : "Something went wrong.",
           );
-        } finally {
           setLoading(false);
         }
       },
@@ -1612,43 +1659,8 @@ export default function NoteEditor({ mode, initialNote }: Props) {
   // ============================================
 
   function removePendingFile(id: string) {
+    pendingRef.current = pendingRef.current.filter((item) => item.id !== id);
     setPendingFiles((list) => list.filter((item) => item.id !== id));
-  }
-
-  // ============================================
-  // GO BACK
-  // ============================================
-
-  function goBack() {
-    const originalAttachments = (initialNote?.attachments ?? [])
-      .map((attachment) => attachment.key)
-      .join();
-
-    const currentAttachments = attachments
-      .map((attachment) => attachment.key)
-      .join();
-
-    const hasChanges =
-      title !== (initialNote?.title || "") ||
-      contentDirty ||
-      category !== (initialNote?.category || "Personal") ||
-      currentAttachments !== originalAttachments ||
-      pendingFiles.length > 0;
-
-    if (hasChanges) {
-      setConfirm({
-        title: "Discard your changes?",
-        message: "Anything you've written or attached since the last save will be lost.",
-        confirmLabel: "Discard",
-        cancelLabel: "Keep editing",
-        danger: true,
-        onConfirm: () => router.push("/"),
-      });
-
-      return;
-    }
-
-    router.push("/");
   }
 
   // ============================================
@@ -1666,12 +1678,24 @@ export default function NoteEditor({ mode, initialNote }: Props) {
           <ArrowLeft className="h-5 w-5" />
         </button>
 
-        <span className="text-[13px] font-medium text-ink-soft">
-          {mode === "edit" ? "Edit note" : "New note"}
-        </span>
+        <button
+          type="button"
+          onClick={() => {
+            dirtyRef.current = true;
+            void runSave();
+          }}
+          disabled={saveStatus !== "error"}
+          className="text-[13px] font-medium text-ink-soft disabled:cursor-default">
+          {saveStatus === "saving" && "Saving..."}
+          {saveStatus === "saved" && "Saved ✓"}
+          {saveStatus === "error" && (
+            <span className="text-red-500">Not saved · Tap to retry</span>
+          )}
+          {saveStatus === "idle" && (noteId ? "Edit note" : "New note")}
+        </button>
 
-        <div className="flex items-center gap-1">
-          {mode === "edit" && (
+        <div className="flex h-10 w-10 items-center justify-center">
+          {noteId && (
             <button
               onClick={deleteNote}
               disabled={loading}
@@ -1680,19 +1704,6 @@ export default function NoteEditor({ mode, initialNote }: Props) {
               <Trash2 className="h-[18px] w-[18px]" />
             </button>
           )}
-
-          <button
-            onClick={saveNote}
-            aria-label="Save note"
-            disabled={
-              loading ||
-              uploading ||
-              !userId ||
-              (!title.trim() && !content.trim() && pendingFiles.length === 0)
-            }
-            className="flex h-10 w-10 items-center justify-center rounded-control bg-ink text-canvas disabled:opacity-40">
-            <Check className="h-5 w-5" />
-          </button>
         </div>
       </header>
 
@@ -1700,7 +1711,10 @@ export default function NoteEditor({ mode, initialNote }: Props) {
         <input
           type="text"
           value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          onChange={(e) => {
+            setTitle(e.target.value);
+            scheduleAutosave();
+          }}
           placeholder="Title"
           autoFocus={mode === "new"}
           disabled={loading}
@@ -1719,7 +1733,10 @@ export default function NoteEditor({ mode, initialNote }: Props) {
               key={cat}
               type="button"
               disabled={loading}
-              onClick={() => setCategory(cat)}
+              onClick={() => {
+                setCategory(cat);
+                scheduleAutosave();
+              }}
               className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control border-theme px-3.5 py-1.5 text-[13px] font-medium ${
                 category === cat
                   ? "border-transparent bg-cat-journal text-on-accent"
@@ -1962,6 +1979,6 @@ export default function NoteEditor({ mode, initialNote }: Props) {
           }}
         />
       )}
-     </div>
+    </div>
   );
 }

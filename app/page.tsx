@@ -15,7 +15,9 @@ import SearchBar from "@/components/SearchBar";
 import CategoryFilter from "@/components/CategoryFilter";
 import FAB from "@/components/FAB";
 import SettingsLink from "@/components/SettingsLink";
-import { NotesList } from "@/components/NoteCard";
+// import { NotesList } from "@/components/NoteCard";
+import { NotesList } from "@/components/NotesList";
+
 export default function HomePage() {
   const { notes, isLoaded, togglePin } = useNotes();
 
