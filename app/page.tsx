@@ -25,6 +25,7 @@ export default function HomePage() {
   const user = useSelector((state: RootState) => state.user);
 
   const [query, setQuery] = useState("");
+  
   const [activeCategory, setActiveCategory] = useState<Category | "All">("All");
 
   const dispatch = useDispatch();
