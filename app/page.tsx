@@ -8,25 +8,30 @@ import { UserRound } from "lucide-react";
 
 import { RootState } from "@/app/store/store";
 import { clearUser } from "@/app/store/userSlice";
-import { useNotes } from "@/lib/useNotes";
-import { CATEGORIES, Category } from "@/lib/types";
+import { notesReset } from "@/app/store/notesSlice";
+import { CATEGORIES } from "@/lib/types";
+import { useNoteView } from "@/lib/useNoteView";
+import {
+  countByCategory,
+  searchNotes,
+  type CategoryOrAll,
+} from "@/lib/notesFilter";
 
 import SearchBar from "@/components/SearchBar";
 import CategoryFilter from "@/components/CategoryFilter";
 import FAB from "@/components/FAB";
+import ViewToggle from "@/components/ViewToggle";
 import SettingsLink from "@/components/SettingsLink";
-// import { NotesList } from "@/components/NoteCard";
 import { NotesList } from "@/components/NotesList";
 
 export default function HomePage() {
-  const { notes, isLoaded, togglePin } = useNotes();
-
-  // Get authenticated user data from Redux.
+  // Authenticated user + cached notes come from Redux (NotesList fetches them).
   const user = useSelector((state: RootState) => state.user);
+  const notes = useSelector((state: RootState) => state.notes.items);
 
   const [query, setQuery] = useState("");
-  
-  const [activeCategory, setActiveCategory] = useState<Category | "All">("All");
+  const [activeCategory, setActiveCategory] = useState<CategoryOrAll>("All");
+  const [view, setView] = useNoteView();
 
   const dispatch = useDispatch();
 
@@ -37,13 +42,12 @@ export default function HomePage() {
         label: "Yes, Logout",
         onClick: async () => {
           try {
-            console.log("logout clicked");
-
             // 1. End the session first, without auto-redirect
             await signOut({ redirect: false, callbackUrl: "/login" });
 
-            // 2. Then clear client state
+            // 2. Then clear client state (user + cached notes)
             dispatch(clearUser());
+            dispatch(notesReset());
 
             // 3. Hard navigation so all cached state is dropped
             window.location.href = "/login";
@@ -57,45 +61,15 @@ export default function HomePage() {
       duration: 6000,
     });
   };
-  const searched = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  // Search drives the chip counts; NotesList applies search + category itself.
+  const searched = useMemo(() => searchNotes(notes, query), [notes, query]);
 
-    if (!q) return notes;
-
-    return notes.filter(
-      (n) =>
-        n.title.toLowerCase().includes(q) ||
-        n.content.toLowerCase().includes(q),
-    );
-  }, [notes, query]);
-
-  const counts = useMemo(() => {
-    const map: Partial<Record<Category | "All", number>> = {
-      All: searched.length,
-    };
-
-    for (const cat of CATEGORIES) {
-      map[cat] = searched.filter((n) => n.category === cat).length;
-    }
-
-    return map;
-  }, [searched]);
-
-  const visible = useMemo(() => {
-    const filtered =
-      activeCategory === "All"
-        ? searched
-        : searched.filter((n) => n.category === activeCategory);
-
-    return [...filtered].sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-    });
-  }, [searched, activeCategory]);
+  const counts = useMemo(
+    () => countByCategory(searched, CATEGORIES),
+    [searched],
+  );
 
   const hasAnyNotes = notes.length > 0;
-  const hasResults = visible.length > 0;
 
   return (
     <div className="flex min-h-dvh flex-col pb-28">
@@ -176,9 +150,18 @@ export default function HomePage() {
           </div>
         )}
       </header>
-      <NotesList />
 
-      {isLoaded && <FAB />}
+      <main className="flex-1 px-5 pt-4">
+        {hasAnyNotes && (
+          <div className="mb-3 flex justify-end">
+            <ViewToggle value={view} onChange={setView} />
+          </div>
+        )}
+
+        <NotesList query={query} category={activeCategory} view={view} />
+      </main>
+
+      {user?.userId && <FAB />}
     </div>
   );
 }

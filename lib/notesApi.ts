@@ -1,40 +1,9 @@
-// Save as: lib/notesApi.ts
-// Single place for the Notes API + shared types (used by the slice, list and editor).
+// Single place for the Notes API calls.
+// Types live in lib/types.ts and are re-exported here for convenience.
 
-export type Category =
-  | "Personal"
-  | "Work"
-  | "Ideas"
-  | "Journal"
-  | "To-do"
-  | "Other";
+import type { Attachment, Note, NoteDraft } from "./types";
 
-export interface Attachment {
-  id: string;
-  fileName: string;
-  contentType: string;
-  size: number;
-  key: string;
-  uploadedAt?: string;
-}
-
-export interface Note {
-  id: string;
-  userId?: string;
-  title: string;
-  content: string;
-  category: Category;
-  pinned: boolean;
-  attachments?: Attachment[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface NoteDraft {
-  title: string;
-  content: string;
-  category: Category;
-}
+export type { Attachment, Category, Note, NoteDraft } from "./types";
 
 export interface ApiResponse<T = unknown> {
   success: boolean;
@@ -49,9 +18,9 @@ export interface ApiResponse<T = unknown> {
   attachments?: Attachment[];
 }
 
-export const NOTES_API =
-  process.env.NEXT_PUBLIC_NOTES_API ??
-  "https://e0c8z9dp7l.execute-api.ap-south-1.amazonaws.com/dev";
+// Same-origin proxy (app/api/notes/route.ts). It checks the NextAuth session,
+// attaches the AWS bearer token and overrides userId from the verified JWT.
+export const NOTES_API = "/api/notes";
 
 // ============================================
 // BASE REQUEST (all operations use POST)
@@ -84,8 +53,12 @@ export async function notesRequest<T = unknown>(
           : result.body;
     }
   } catch {
-    console.error("Invalid API response:", responseText);
+    console.error("Invalid API response");
     throw new Error("Invalid server response.");
+  }
+
+  if (response.status === 401) {
+    throw new Error("Your session has expired. Please sign in again.");
   }
 
   if (!response.ok || !result?.success) {
@@ -117,6 +90,8 @@ export function normalizeNote(raw: any): Note {
 
 // ============================================
 // NOTE OPERATIONS
+// (userId is still sent for the Lambda's convenience, but the proxy
+//  overwrites it with the id from the verified session.)
 // ============================================
 
 export async function getNotes(userId: string): Promise<Note[]> {
