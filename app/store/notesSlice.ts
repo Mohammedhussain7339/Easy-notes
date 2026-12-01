@@ -14,7 +14,6 @@ import {
 import { useDispatch } from "react-redux";
 import {
   getNotes,
-  removeNote,
   setNotePinned,
   type Attachment,
   type Note,
@@ -34,6 +33,9 @@ export interface NotesState {
   error: string;
   userId: string | null;
   lastFetchedAt: number;
+  // Notes hidden while their "Undo" window is open (see lib/undoDelete.ts).
+  // A refetch must not bring them back before the delete is committed.
+  pendingDeleteIds: string[];
 }
 
 type NotesRoot = { notes: NotesState };
@@ -44,6 +46,7 @@ const initialState: NotesState = {
   error: "",
   userId: null,
   lastFetchedAt: 0,
+  pendingDeleteIds: [],
 };
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -107,28 +110,6 @@ export const toggleNotePin = createAsyncThunk<
   }
 });
 
-// Optimistic delete, puts the note back if the API fails
-export const deleteNoteById = createAsyncThunk<
-  void,
-  { userId: string; id: string },
-  { state: NotesRoot; rejectValue: string }
->("notes/delete", async ({ userId, id }, { getState, dispatch, rejectWithValue }) => {
-  const note = getState().notes.items.find((n) => n.id === id);
-
-  if (!note) return;
-
-  dispatch(noteRemoved(id));
-
-  try {
-    await removeNote(userId, id);
-  } catch (err) {
-    dispatch(noteUpserted(note));
-    return rejectWithValue(
-      errorMessage(err, "Couldn't delete the note. Try again."),
-    );
-  }
-});
-
 // ============================================
 // SLICE
 // ============================================
@@ -158,6 +139,33 @@ const notesSlice = createSlice({
 
     noteRemoved(state, action: PayloadAction<string>) {
       state.items = state.items.filter((n) => n.id !== action.payload);
+    },
+
+    // Delete started: hide the note, but the API call has not happened yet
+    deleteScheduled(state, action: PayloadAction<string>) {
+      state.items = state.items.filter((n) => n.id !== action.payload);
+
+      if (!state.pendingDeleteIds.includes(action.payload)) {
+        state.pendingDeleteIds.push(action.payload);
+      }
+    },
+
+    // Undo (or a failed delete): the note comes back
+    deleteUndone(state, action: PayloadAction<Note>) {
+      state.pendingDeleteIds = state.pendingDeleteIds.filter(
+        (id) => id !== action.payload.id,
+      );
+
+      if (!state.items.some((n) => n.id === action.payload.id)) {
+        state.items.unshift(action.payload);
+      }
+    },
+
+    // The API confirmed the delete
+    deleteSettled(state, action: PayloadAction<string>) {
+      state.pendingDeleteIds = state.pendingDeleteIds.filter(
+        (id) => id !== action.payload,
+      );
     },
 
     attachmentAdded(
@@ -207,7 +215,9 @@ const notesSlice = createSlice({
         state.error = "";
       })
       .addCase(fetchNotes.fulfilled, (state, action) => {
-        state.items = action.payload;
+        state.items = action.payload.filter(
+          (n) => !state.pendingDeleteIds.includes(n.id),
+        );
         state.status = "succeeded";
         state.lastFetchedAt = Date.now();
       })
@@ -223,6 +233,9 @@ export const {
   noteUpserted,
   notePatched,
   noteRemoved,
+  deleteScheduled,
+  deleteUndone,
+  deleteSettled,
   attachmentAdded,
   attachmentRemoved,
   notesReset,

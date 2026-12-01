@@ -18,6 +18,11 @@ import {
   updateNote,
 } from "@/lib/notesApi";
 import type { Attachment, Category, Note, NoteDraft } from "@/lib/notesApi";
+import { CATEGORIES } from "@/lib/types";
+import { CREDENTIAL_PATTERN } from "@/lib/markdownText";
+import { ColorHighlight, TextColor } from "@/lib/editorMarks";
+import { MARKER_COLORS, TEXT_COLORS } from "@/lib/editorColors";
+import ColorMenu from "@/components/ColorMenu";
 
 import {
   EditorContent,
@@ -29,7 +34,6 @@ import {
 } from "@tiptap/react";
 import type { Editor, NodeViewProps } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import Highlight from "@tiptap/extension-highlight";
 import Link from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Markdown } from "tiptap-markdown";
@@ -52,7 +56,9 @@ import {
   Paperclip,
   Pencil,
   Redo2,
+  Strikethrough,
   Trash2,
+  Type,
   Undo2,
   X,
 } from "lucide-react";
@@ -90,15 +96,6 @@ interface UploadUrlResult {
 // CONSTANTS
 // ============================================
 
-const CATEGORIES: Category[] = [
-  "Personal",
-  "Work",
-  "Ideas",
-  "Journal",
-  "To-do",
-  "Other",
-];
-
 const CATEGORY_COLORS: Record<Category, string> = {
   Personal: "bg-blue-400",
   Work: "bg-purple-400",
@@ -128,8 +125,6 @@ const MIME_TYPES: Record<string, string> = {
   doc: "application/msword",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 };
-
-const NOTES_API = "https://e0c8z9dp7l.execute-api.ap-south-1.amazonaws.com/dev";
 
 // ============================================
 // FILE HELPERS
@@ -298,9 +293,6 @@ async function deleteAttachment(
 // ============================================
 // CREDENTIAL HELPERS
 // ============================================
-
-const CREDENTIAL_PATTERN =
-  /^\s*(user\s*id|username|user\s*name|login|email|password|passcode|api\s*key|access\s*key|secret|token|access\s*token|refresh\s*token|client\s*id|client\s*secret|account\s*id|pin)\s*[:=]\s*(.+?)\s*$/i;
 
 const SENSITIVE_LABEL = /password|passcode|secret|token|key|pin/i;
 
@@ -581,6 +573,7 @@ const EDITOR_CLASS = [
   "[&_ul]:my-1 [&_ul]:list-disc [&_ul]:pl-6",
   "[&_ol]:my-1 [&_ol]:list-decimal [&_ol]:pl-6",
   "[&_li>p]:my-0",
+  "[&_s]:opacity-60 [&_s]:decoration-2",
   "[&_strong]:font-semibold",
   "[&_a]:break-all [&_a]:text-blue-500 [&_a]:underline [&_a]:underline-offset-4 hover:[&_a]:text-blue-600",
   "[&_mark]:rounded [&_mark]:bg-yellow-200 [&_mark]:px-1 [&_mark]:text-yellow-950",
@@ -596,7 +589,7 @@ const EDITOR_CLASS = [
 const EDITOR_PLACEHOLDER = `Start writing...
 
 ## Heading   - Bullet   1. Step
-**Bold**   ==Highlight==
+**Bold**   ~~Done~~   ==Highlight==
 Password: your-password`;
 
 // ============================================
@@ -1172,7 +1165,8 @@ export default function NoteEditor({ mode, initialNote }: Props) {
         blockquote: false,
         horizontalRule: false,
       }),
-      Highlight,
+      ColorHighlight, // marker with colours
+      TextColor, // coloured text
       Link.configure({
         openOnClick: false,
         autolink: true,
@@ -1663,6 +1657,31 @@ export default function NoteEditor({ mode, initialNote }: Props) {
     setPendingFiles((list) => list.filter((item) => item.id !== id));
   }
 
+  // "Done" button for to-do lines: with only a cursor (nothing selected) the
+  // whole line gets the strikethrough, with a selection only that text does.
+  function toggleDone() {
+    if (!editor) return;
+
+    const { selection } = editor.state;
+    const { empty, $from } = selection;
+
+    if (empty && $from.parent.isTextblock && $from.parent.content.size > 0) {
+      const cursor = selection.from;
+
+      editor
+        .chain()
+        .focus()
+        .setTextSelection({ from: $from.start(), to: $from.end() })
+        .toggleStrike()
+        .setTextSelection(cursor)
+        .run();
+
+      return;
+    }
+
+    editor.chain().focus().toggleStrike().run();
+  }
+
   // ============================================
   // UI
   // ============================================
@@ -1751,9 +1770,9 @@ export default function NoteEditor({ mode, initialNote }: Props) {
         </div>
 
         {/* RICH TEXT EDITOR */}
-        <div className="mt-5 overflow-hidden rounded-2xl border border-border bg-surface">
+        <div className="mt-5 rounded-2xl border border-border bg-surface">
           {/* TOOLBAR */}
-          <div className="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5">
+          <div className="sticky top-[60px] z-10 flex items-center justify-between gap-2 rounded-t-[15px] border-b border-border bg-surface-solid px-2 py-1.5">
             <div className="no-scrollbar flex items-center gap-0.5 overflow-x-auto">
               <HeadingMenu editor={editor} disabled={!editor || loading} />
 
@@ -1766,12 +1785,64 @@ export default function NoteEditor({ mode, initialNote }: Props) {
               </ToolButton>
 
               <ToolButton
-                label="Highlight"
-                active={editor?.isActive("highlight")}
+                label="Mark as done (strikethrough)"
+                active={editor?.isActive("strike")}
                 disabled={!editor || loading}
-                onClick={() => editor?.chain().focus().toggleHighlight().run()}>
-                <Highlighter className="h-4 w-4" />
+                onClick={toggleDone}>
+                <Strikethrough className="h-4 w-4" />
               </ToolButton>
+
+              <ColorMenu
+                label="Text color"
+                icon={<Type className="h-4 w-4" />}
+                options={TEXT_COLORS}
+                current={editor?.getAttributes("textColor").color ?? null}
+                active={Boolean(editor?.isActive("textColor"))}
+                disabled={!editor || loading}
+                clearLabel="Remove color"
+                onPick={(color) =>
+                  editor
+                    ?.chain()
+                    .focus()
+                    .extendMarkRange("textColor")
+                    .setTextColor(color)
+                    .run()
+                }
+                onClear={() =>
+                  editor
+                    ?.chain()
+                    .focus()
+                    .extendMarkRange("textColor")
+                    .unsetTextColor()
+                    .run()
+                }
+              />
+
+              <ColorMenu
+                label="Marker"
+                icon={<Highlighter className="h-4 w-4" />}
+                options={MARKER_COLORS}
+                current={editor?.getAttributes("highlight").color || null}
+                active={Boolean(editor?.isActive("highlight"))}
+                disabled={!editor || loading}
+                clearLabel="Remove marker"
+                onPick={(color) =>
+                  editor
+                    ?.chain()
+                    .focus()
+                    .extendMarkRange("highlight")
+                    .setHighlight({ color })
+                    .run()
+                }
+                onClear={() =>
+                  editor
+                    ?.chain()
+                    .focus()
+                    .extendMarkRange("highlight")
+                    .unsetHighlight()
+                    .run()
+                }
+              />
 
               <ToolButton
                 label="Bullet list"

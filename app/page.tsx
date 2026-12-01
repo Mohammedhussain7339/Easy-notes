@@ -11,6 +11,8 @@ import { clearUser } from "@/app/store/userSlice";
 import { notesReset } from "@/app/store/notesSlice";
 import { CATEGORIES } from "@/lib/types";
 import { useNoteView } from "@/lib/useNoteView";
+import { useNoteSort } from "@/lib/useNoteSort";
+import { flushPendingDeletes } from "@/lib/undoDelete";
 import {
   countByCategory,
   searchNotes,
@@ -21,6 +23,7 @@ import SearchBar from "@/components/SearchBar";
 import CategoryFilter from "@/components/CategoryFilter";
 import FAB from "@/components/FAB";
 import ViewToggle from "@/components/ViewToggle";
+import SortMenu from "@/components/SortMenu";
 import SettingsLink from "@/components/SettingsLink";
 import { NotesList } from "@/components/NotesList";
 
@@ -32,6 +35,7 @@ export default function HomePage() {
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<CategoryOrAll>("All");
   const [view, setView] = useNoteView();
+  const [sort, setSort] = useNoteSort();
 
   const dispatch = useDispatch();
 
@@ -42,6 +46,9 @@ export default function HomePage() {
         label: "Yes, Logout",
         onClick: async () => {
           try {
+            // 0. Finish deletes that are still waiting for their Undo window
+            await flushPendingDeletes();
+
             // 1. End the session first, without auto-redirect
             await signOut({ redirect: false, callbackUrl: "/login" });
 
@@ -153,12 +160,18 @@ export default function HomePage() {
 
       <main className="flex-1 px-5 pt-4">
         {hasAnyNotes && (
-          <div className="mb-3 flex justify-end">
+          <div className="mb-3 flex items-center justify-end gap-2">
+            <SortMenu value={sort} onChange={setSort} />
             <ViewToggle value={view} onChange={setView} />
           </div>
         )}
 
-        <NotesList query={query} category={activeCategory} view={view} />
+        <NotesList
+          query={query}
+          category={activeCategory}
+          view={view}
+          sort={sort}
+        />
       </main>
 
       {user?.userId && <FAB />}

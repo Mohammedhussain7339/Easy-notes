@@ -17,7 +17,18 @@ function startOfDay(d: Date): number {
 
 const DAY = 86_400_000;
 
-export function groupByDate(notes: Note[], now: Date = new Date()): NoteGroup[] {
+interface DateGroupOptions {
+  now?: Date;
+  // Which date decides the bucket (follows the "Date created" sort)
+  field?: "updatedAt" | "createdAt";
+  // false: pinned notes stay in their date bucket instead of a "Pinned" section
+  pinnedFirst?: boolean;
+}
+
+export function groupByDate(
+  notes: Note[],
+  { now = new Date(), field = "updatedAt", pinnedFirst = true }: DateGroupOptions = {},
+): NoteGroup[] {
   const today = startOfDay(now);
 
   const buckets: NoteGroup[] = [
@@ -32,12 +43,12 @@ export function groupByDate(notes: Note[], now: Date = new Date()): NoteGroup[] 
   const [pinned, todayB, yesterday, week, month, earlier] = buckets;
 
   for (const note of notes) {
-    if (note.pinned) {
+    if (pinnedFirst && note.pinned) {
       pinned.notes.push(note);
       continue;
     }
 
-    const t = Date.parse(note.updatedAt || "");
+    const t = Date.parse(note[field] || "");
     const diffDays = Number.isNaN(t)
       ? Infinity
       : Math.floor((today - startOfDay(new Date(t))) / DAY);

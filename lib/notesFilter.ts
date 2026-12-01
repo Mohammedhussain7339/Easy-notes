@@ -1,35 +1,81 @@
 // Client-side search / category filter / sort for the notes list.
 // Pure functions: no API calls, they only work on the Redux cache.
 
+import { plainText, queryTerms } from "./markdownText";
 import type { Category, Note } from "./types";
 
 export type CategoryOrAll = Category | "All";
 
-export function searchNotes(notes: Note[], query: string): Note[] {
-  const q = query.trim().toLowerCase();
+// ============================================
+// SORT
+// ============================================
 
-  if (!q) return notes;
+export type SortKey = "updated" | "created" | "title";
 
-  return notes.filter(
-    (n) =>
-      n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q),
-  );
+export interface SortOptions {
+  sort: SortKey;
+  pinnedFirst: boolean;
 }
 
-// Pinned first, then most recently edited
-export function sortNotes(notes: Note[]): Note[] {
-  return [...notes].sort(
-    (a, b) =>
-      Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
-      (Date.parse(b.updatedAt || "") || 0) -
-        (Date.parse(a.updatedAt || "") || 0),
-  );
+export const DEFAULT_SORT: SortOptions = { sort: "updated", pinnedFirst: true };
+
+function time(iso: string | undefined): number {
+  return Date.parse(iso || "") || 0;
+}
+
+export function sortNotes(
+  notes: Note[],
+  { sort, pinnedFirst }: SortOptions = DEFAULT_SORT,
+): Note[] {
+  return [...notes].sort((a, b) => {
+    if (pinnedFirst) {
+      const pinned = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinned) return pinned;
+    }
+
+    if (sort === "title") {
+      const at = a.title.trim();
+      const bt = b.title.trim();
+
+      // Untitled notes go last
+      if (!at !== !bt) return at ? -1 : 1;
+
+      const byTitle = at.localeCompare(bt, undefined, {
+        sensitivity: "base",
+        numeric: true,
+      });
+
+      return byTitle || time(b.updatedAt) - time(a.updatedAt);
+    }
+
+    const field = sort === "created" ? "createdAt" : "updatedAt";
+
+    return time(b[field]) - time(a[field]);
+  });
+}
+
+// ============================================
+// SEARCH (all words must match the title or the text)
+// ============================================
+
+export function searchNotes(notes: Note[], query: string): Note[] {
+  const terms = queryTerms(query);
+
+  if (terms.length === 0) return notes;
+
+  return notes.filter((n) => {
+    // plainText() masks credential values, so passwords can't be searched
+    const haystack = `${n.title}\n${plainText(n.content)}`.toLowerCase();
+
+    return terms.every((term) => haystack.includes(term));
+  });
 }
 
 export function filterAndSortNotes(
   notes: Note[],
   query: string,
   category: CategoryOrAll,
+  sort: SortOptions = DEFAULT_SORT,
 ): Note[] {
   const searched = searchNotes(notes, query);
 
@@ -38,7 +84,7 @@ export function filterAndSortNotes(
       ? searched
       : searched.filter((n) => n.category === category);
 
-  return sortNotes(filtered);
+  return sortNotes(filtered, sort);
 }
 
 // Chip counts: based on the search result, so they follow the query

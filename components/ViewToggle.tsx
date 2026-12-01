@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   AlignJustify,
   Check,
@@ -11,6 +11,7 @@ import {
   List,
   Tag,
 } from "lucide-react";
+import { useDismiss } from "@/lib/useDismiss";
 import type { NoteView } from "@/lib/useNoteView";
 
 interface ViewToggleProps {
@@ -53,26 +54,7 @@ export default function ViewToggle({ value, onChange }: ViewToggleProps) {
 
   const current = OPTIONS.find((o) => o.id === value) ?? OPTIONS[0];
 
-  // Close on outside click / Escape
-  useEffect(() => {
-    if (!open) return;
-
-    function onPointerDown(e: PointerEvent) {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
-    }
-
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpen(false);
-    }
-
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKey);
-
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  useDismiss(rootRef, open, () => setOpen(false));
 
   return (
     <div ref={rootRef} className="relative">

@@ -4,17 +4,30 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useSelector } from "react-redux";
 import { useSession } from "next-auth/react";
-import { Paperclip, Pin, Trash2, RefreshCw, ArrowRight } from "lucide-react";
+import {
+  ArrowRight,
+  Paperclip,
+  Pin,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import type { RootState } from "@/app/store/store";
 import type { Note } from "@/lib/notesApi";
-import { filterAndSortNotes, type CategoryOrAll } from "@/lib/notesFilter";
+import HighlightText from "@/components/HighlightText";
+import {
+  DEFAULT_SORT,
+  filterAndSortNotes,
+  type CategoryOrAll,
+  type SortOptions,
+} from "@/lib/notesFilter";
+import { previewText, queryTerms } from "@/lib/markdownText";
+import { scheduleNoteDelete } from "@/lib/undoDelete";
 import { useOnlineStatus } from "@/lib/useOnlineStatus";
 import { groupByCategory, groupByDate } from "@/lib/notesGroups";
 import { CATEGORIES } from "@/lib/types";
 import type { NoteView } from "@/lib/useNoteView";
-import { categoryStyle, excerpt, formatRelativeDate } from "@/lib/utils";
+import { categoryStyle, formatRelativeDate } from "@/lib/utils";
 import {
-  deleteNoteById,
   fetchNotes,
   notesReset,
   toggleNotePin,
@@ -42,7 +55,11 @@ interface NoteCardProps {
   disabled?: boolean;
   index: number;
   view?: CardLayout;
+  // Lower-case search words: highlighted in the title and the preview
+  terms?: string[];
 }
+
+const NO_TERMS: string[] = [];
 
 // Pin + delete buttons, shared by every view
 function CardActions({
@@ -111,6 +128,7 @@ export default function NoteCard({
   disabled = false,
   index,
   view = "list",
+  terms = NO_TERMS,
 }: NoteCardProps) {
   const style = categoryStyle(note.category);
   const attachmentCount = note.attachments?.length ?? 0;
@@ -149,7 +167,7 @@ export default function NoteCard({
         />
 
         <h3 className="min-w-0 flex-1 truncate font-display text-[15px] font-semibold text-ink">
-          {note.title || "Untitled note"}
+          <HighlightText text={note.title || "Untitled note"} terms={terms} />
         </h3>
 
         <span className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] uppercase tracking-wide text-ink-faint">
@@ -187,7 +205,7 @@ export default function NoteCard({
           </span>
 
           <h3 className="line-clamp-2 font-display text-[16px] font-semibold leading-snug text-ink">
-            {note.title || "Untitled note"}
+            <HighlightText text={note.title || "Untitled note"} terms={terms} />
           </h3>
 
           <p
@@ -195,8 +213,13 @@ export default function NoteCard({
               masonry ? "line-clamp-6" : "line-clamp-4"
             }`}
           >
-            {excerpt(note.content, masonry ? 260 : 160) ||
-              "No additional text"}
+            <HighlightText
+              text={
+                previewText(note.content, masonry ? 260 : 160, terms) ||
+                "No additional text"
+              }
+              terms={terms}
+            />
           </p>
 
           <div className="mt-auto flex items-end justify-between gap-1 pt-3">
@@ -248,10 +271,15 @@ export default function NoteCard({
             )}
           </div>
           <h3 className="truncate font-display text-[17px] font-semibold leading-snug text-ink">
-            {note.title || "Untitled note"}
+            <HighlightText text={note.title || "Untitled note"} terms={terms} />
           </h3>
           <p className="mt-1 line-clamp-2 text-[13.5px] leading-relaxed text-ink-soft">
-            {excerpt(note.content, 108) || "No additional text"}
+            <HighlightText
+              text={
+                previewText(note.content, 108, terms) || "No additional text"
+              }
+              terms={terms}
+            />
           </p>
           <p className="mt-2 flex items-center gap-2 font-mono text-[11px] uppercase tracking-wide text-ink-faint">
             {formatRelativeDate(note.updatedAt)}
@@ -348,12 +376,14 @@ interface NotesListProps {
   category?: CategoryOrAll;
   // Layout of the cards: list (default), grid or compact
   view?: NoteView;
+  sort?: SortOptions;
 }
 
 export function NotesList({
   query = "",
   category = "All",
   view = "list",
+  sort = DEFAULT_SORT,
 }: NotesListProps) {
   const dispatch = useAppDispatch();
 
@@ -406,20 +436,27 @@ export function NotesList({
     };
   }, [userId, dispatch]);
 
-  // Search + category filter, then pinned first / most recently edited
+  // Search + category filter, then the chosen sort order
   const visibleNotes = useMemo(
-    () => filterAndSortNotes(notes, query, category),
-    [notes, query, category],
+    () => filterAndSortNotes(notes, query, category, sort),
+    [notes, query, category, sort],
   );
+
+  const terms = useMemo(() => queryTerms(query), [query]);
 
   const isFiltering = query.trim() !== "" || category !== "All";
 
   // Only the grouped views need sections
   const groups = useMemo(() => {
-    if (view === "timeline") return groupByDate(visibleNotes);
+    if (view === "timeline") {
+      return groupByDate(visibleNotes, {
+        field: sort.sort === "created" ? "createdAt" : "updatedAt",
+        pinnedFirst: sort.pinnedFirst,
+      });
+    }
     if (view === "category") return groupByCategory(visibleNotes, CATEGORIES);
     return [];
-  }, [view, visibleNotes]);
+  }, [view, visibleNotes, sort]);
 
   // ----------------------------------------
   // PIN / DELETE (optimistic logic lives in the slice)
@@ -442,31 +479,14 @@ export function NotesList({
     }
   }
 
-  async function handleDelete(id: string) {
-    if (busyId || !userId) return;
+  // No confirm dialog: the note is hidden at once and an "Undo" toast stays
+  // for 5 seconds. The API call happens after that (lib/undoDelete.ts).
+  function handleDelete(id: string) {
+    if (!userId) return;
 
     const note = notes.find((n) => n.id === id);
 
-    if (!note) return;
-
-    const confirmed = window.confirm(
-      `Delete "${note.title || "Untitled note"}"? This can't be undone.`,
-    );
-
-    if (!confirmed) return;
-
-    setBusyId(id);
-    setActionError("");
-
-    try {
-      await dispatch(deleteNoteById({ userId, id })).unwrap();
-    } catch (err) {
-      setActionError(
-        typeof err === "string" ? err : "Couldn't delete the note. Try again.",
-      );
-    } finally {
-      setBusyId(null);
-    }
+    if (note) scheduleNoteDelete(userId, note);
   }
 
   // ----------------------------------------
@@ -561,6 +581,7 @@ export function NotesList({
         note={note}
         index={index}
         view={cardLayout}
+        terms={terms}
         disabled={busyId === note.id}
         onTogglePin={handleTogglePin}
         onDelete={handleDelete}
